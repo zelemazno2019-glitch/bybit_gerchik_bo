@@ -32,3 +32,6 @@ signals.csv
 
 # Secrets (если есть)
 .env
+# Service/AI tools
+.claude/
+.codersinflow/
