@@ -1,0 +1,251 @@
+1) Что делает бот в целом
+Это сканер 15‑минутных свечей по списку WATCHLIST на Bybit linear futures/perp, который:
+
+1) Каждые POLL_SECONDS (у тебя 5 минут) скачивает по каждому символу limit=250 свечей.
+2) Берёт последнюю закрытую свечу (candles[-2]) и по ней:
+- определяет тренд через EMA50/EMA200,
+- проверяет ATR% (волатильность),
+- проверяет объём относительно среднего,
+- проверяет pullback (кол-во противотрендовых свечей),
+- ищет паттерн 1‑2‑3 на последних 3 закрытых свечах,
+- строит торговый план (Entry/SL/TP) и шлёт сообщение в Telegram.
+3) Дополнительно (если в TARGET_LEVELS есть уровни) шлёт уведомления, когда свеча закрылась выше/ниже уровня.
+
+Бот не торгует, он только уведомляет (хотя OBSERVE_ONLY=False включает отправку алертов).
+
+2) Главные файлы и их роли
+main.py
+Оркестратор: цикл, получение свечей, фильтры, дедуп/кулдауны, сбор сообщения.
+
+config.py
+Конфиг: список символов, параметры стратегии, режимы входа, уровни.
+
+bybit_api.py
+Работа с Bybit через pybit:
+- get_candles() — получить свечи,
+- get_tick_size() — шаг цены инструмента (tickSize),
+- round_price_to_tick() — округление цены к тику.
+
+indicators.py
+Индикаторы:
+- ema() — EMA по close,
+- atr() — ATR по последним period барам.
+
+structure.py
+pullback_candles() — считает количество последних подряд свечей против тренда.
+
+strategy.py
+entry_123() — проверка паттерна 1‑2‑3 на последних свечах.
+
+alerts.py
+send_alert() — отправка в Telegram через HTTP запрос.
+
+env.py + .env
+Подгрузка ключей API/Telegram.
+
+telegram_test.py
+Тест отправки в Telegram. Опасно: токен/чат у тебя захардкожены прямо в файле.
+
+3) Подробно по функциям (что делают и как используются)
+3.1 Нормализация свечей
+CandleAdapter.normalize(candle_dict) -> dict
+Пытается взять из словаря свечи поля open/high/low/close/volume/ts с разными возможными названиями ключей и привести к float/int.
+
+В твоём случае bybit_api.get_candles() уже отдаёт правильный формат, так что это “страховка”.
+
+normalize_candles(raw_list) -> list
+вызывает CandleAdapter.normalize() для каждой свечи,
+выкидывает свечи где есть None в OHLCV,
+проверяет хронологию по ts и при необходимости разворачивает.
+candle_id(candle, fallback_index)
+Возвращает ts если есть, иначе индекс. Используется для дедупа/антиспама по конкретной свече.
+
+3.2 Работа с “уровнями” (TARGET_LEVELS)
+ensure_levels_map(levels_cfg) -> dict[symbol] = list[{price, note}]
+Приводит конфиг уровней к единому виду (поддерживает:
+- число,
+- список чисел,
+- список dict с price/note).
+
+process_target_levels(levels_map, candles_cache)
+Для каждого символа с уровнями:
+- берёт свечи из кэша, а если нет — догружает limit=50,
+- берёт prev_closed=candles[-3] и last_closed=candles[-2],
+- проверяет “пересечение” уровня закрытием:
+- up_cross = prev_close < level <= last_close
+- down_cross = prev_close > level >= last_close
+- на каждое направление действует LEVEL_ALERT_COOLDOWN (1 час).
+
+3.3 Дедуп/кулдауны сигналов
+should_send_signal(symbol, trend, cid)
+Не отправляет сигнал если:
+- уже отправляли по этой свече (LAST_SIGNAL_CANDLE_ID == cid)
+- не прошёл SIGNAL_COOLDOWN (1 час) для пары (symbol,trend)
+
+mark_signal_sent(...)
+Записывает время и candle_id.
+
+log_reject_once(symbol, reason_key, cid, message)
+Логирует отказ по одной причине только один раз на одну свечу.
+
+log_suppressed_rarely(symbol, trend, message)
+Лог “signal suppressed” печатает не чаще чем раз в SUPPRESSED_LOG_COOLDOWN (15 минут) на пару (symbol,trend).
+
+3.4 Сердце стратегии — process_symbol(symbol, candles)
+Она берёт последнюю закрытую свечу:
+- last_closed = candles[-2]
+- last_price = last_closed["close"]
+- last_vol = last_closed["volume"]
+
+Дальше фильтры/логика:
+
+1) Проверка количества свечей
+
+python
+
+Копировать код
+min_need = max(EMA_SLOW+5, ATR_PERIOD+5, VOLUME_AVG_WINDOW+5, 30)
+2) EMA тренд
+- EMA на “хвосте” данных (warmup x5):
+- fast_len ≈ max(EMA_FAST+1, EMA_FAST*5)
+- slow_len ≈ max(EMA_SLOW+1, EMA_SLOW*5)
+- trend:
+- UP если EMA50 > EMA200
+- DOWN если EMA50 < EMA200
+
+3) ATR фильтр
+- atr_val = atr(candles, ATR_PERIOD)
+- atr_pct = atr_val / last_price
+- сравнение с MIN_ATR_PCT
+
+4) Volume фильтр
+Берёт окно candles[-(VOLUME_AVG_WINDOW+2):-2] — то есть 20 свечей ДО последней закрытой, и сравнивает:
+
+python
+
+Копировать код
+last_vol < avg_vol * MIN_VOLUME_MULT
+У тебя MIN_VOLUME_MULT=0.1, то есть требование очень мягкое.
+
+5) Pullback
+
+python
+
+Копировать код
+pb = pullback_candles(..., trend, max_len=5, min_len=1, use_last_closed=True)
+Если pb == 0 или pb > 5 — отказ.
+То есть ты принимаешь сетапы только когда есть хотя бы 1 противотрендовая свеча подряд (пуллбэк 1..5).
+
+6) Паттерн 1‑2‑3
+entry_123(candles, trend, use_last_closed=True, mode=ENTRY_123_MODE, debug=True)
+
+при use_last_closed=True:
+c1 = candles[-4]
+c2 = candles[-3]
+c3 = candles[-2] (последняя закрытая)
+Логика:
+- trend UP:
+- cond_12: c2.low > c1.low
+- cond_23:
+- CLOSE: c3.close > c2.high
+- WICK: c3.high > c2.high
+- trend DOWN:
+- cond_12: c2.high < c1.high
+- cond_23:
+- CLOSE: c3.close < c2.low
+- WICK: c3.low < c2.low
+
+7) Построение торгового плана
+Берётся tick = get_tick_size(symbol).
+
+Entry:
+- если ENTRY_MODE="MARKET": entry = close последней закрытой (округление nearest)
+- если ENTRY_MODE="BREAKOUT":
+- UP: entry = c3.high + tick (округление up)
+- DOWN: entry = c3.low - tick (округление down)
+
+Stop:
+- ATR buffer = atr_val * ATR_STOP_MULT
+- UP: stop = c3.low - buffer
+- DOWN: stop = c3.high + buffer
+
+TP:
+- RR:2 => tp = entry ± 2*risk
+
+И формируется сообщение в Telegram.
+
+4) Важные проблемы / баги (что исправить)
+(КРИТИЧНО) Ошибка в обработке rate limit в main()
+Сейчас у тебя код:
+
+python
+
+Копировать код
+if "ErrCode: 10006" in msg or "Too many visits" in msg:
+    logging.warning(...)
+time.sleep(RATE_LIMIT_SLEEP)
+time.sleep(RATE_LIMIT_SLEEP) стоит вне if, поэтому бот спит 20 секунд при любой ошибке, даже при временном сетевом сбое/символ не найден/что угодно.
+
+Должно быть так:
+
+python
+
+Копировать код
+# Python
+if "ErrCode: 10006" in msg or "Too many visits" in msg:
+    logging.warning(f"Rate limit hit. Sleeping {RATE_LIMIT_SLEEP}s...")
+    time.sleep(RATE_LIMIT_SLEEP)
+Иначе у тебя производительность сильно падает и поведение “странное”.
+
+(КРИТИЧНО по безопасности) telegram_test.py содержит реальный токен и chat_id
+Этот токен нужно:
+- срочно перевыпустить в BotFather (считай, что он скомпрометирован),
+- удалить/не хранить в репозитории,
+- всегда брать из .env.
+
+Несоответствие WATCHLIST: у тебя не 20, а 23
+В config.py сейчас 23 инструмента. Это нормально, просто уточнение: нагрузка выше.
+
+MIN_ATR в config не используется
+В main.py ты используешь MIN_ATR_PCT, а MIN_ATR нигде не участвует. Либо удалить, либо добавить фильтр на абсолютный ATR.
+
+Нюанс: сигнал “BREAKOUT” формируется уже на пробитой свече
+При ENTRY_123_MODE="WICK" для UP ты требуешь c3.high > c2.high.
+Но entry у тебя c3.high + tick.
+Это означает: паттерн уже “пробил”, а вход предлагается ещё выше.
+Это нормально как “вход на продолжение”, но важно понимать: часто цена уже ходила выше, и потом откатывает — из-за этого бывает ощущение
+
+Чтобы “ощущение догоняю цену” ушло, надо изменить связку “как подтверждаем пробой” + “где ставим вход”. Сейчас у тебя: подтверждение часто по WICK (пробой уже был внутри свечи) + вход ещё выше c3.high + tick → это и даёт чувство позднего входа.
+
+Ниже — 4 рабочих стиля. Выбери один (или скажи, что ближе), и я дам точные правки в твоём коде.
+
+Стиль 1 (самый простой и логичный для твоего текущего кода): CLOSE + BREAKOUT
+Что меняем: подтверждение пробоя делаем строгим по закрытию, тогда вход “за хай” уже не выглядит “догоняющим”.
+
+ENTRY_123_MODE = "CLOSE"
+ENTRY_MODE = "BREAKOUT" (оставляешь как есть)
+Плюсы: меньше ложных “шипов”, вход более оправдан.
+
+Минусы: сигналов будет меньше.
+
+Стиль 2 (чтобы вход был ближе): WICK + RETEST-вход
+Идея: если ты подтверждаешь пробой по WICK (быстро), то вход не нужно ставить “ещё выше хая свечи пробоя”. Логичнее входить на ретест уровня c2.high (для UP) / c2.low (для DOWN).
+
+Как это выглядит по правилам
+UP: вход около c2.high + tick
+DOWN: вход около c2.low - tick
+Плюсы: вход ближе, меньше “догоняния”.
+
+Минусы: ретест может не случиться → часть движений пропустишь.
+
+Что поменять в коде (идея)
+В process_symbol в блоке BREAKOUT заменить entry-логику:
+
+python
+
+Копировать код
+# Python
+# вместо c3.high + tick / c3.low - tick
+c2 = candles[-3]
+
+if trend == "

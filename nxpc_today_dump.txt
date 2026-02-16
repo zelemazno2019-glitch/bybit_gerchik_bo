@@ -1,0 +1,48 @@
+UTC day start: 2026-01-24T00:00:00+00:00  ms=1769212800000
+DB: C:\Users\Alex\Desktop\bybit_gerchik_bot\marketdata.sqlite
+signals_found: 1
+
+==========================================================================================
+id: NXPCUSDT|1769256900000|DOWN|WF_SHORTONLY_MACD_BB_EPS003_TS90
+created_ts_utc: 2026-01-24T12:30:01.453890+00:00
+trend: DOWN
+entry_mode: MARKET
+entry: 0.3688
+sl: 0.3725
+tp: 0.3651
+signal_candle_ts: 1769256900000
+status: active
+entry_fill_ts: 1769256960000
+exit_ts: None
+exit_reason: None
+
+raw_text (first 1500 chars):
+📉 SIGNAL: NXPCUSDT DOWN (WF_SHORTONLY_MACD_BB_EPS003_TS90)
+Close(15m): 0.3688
+Entry(MARKET): 0.3688
+SL: 0.3725
+TP: 0.3651
+BB soft touch eps=0.300%
+time_stop=90m (note)
+
+1m candles after entry_fill_ts (rows=15):
+{'ts': 1769256960000, 'open': 0.3689, 'high': 0.3689, 'low': 0.3688, 'close': 0.3688, 'volume': 387.2}
+{'ts': 1769257020000, 'open': 0.3688, 'high': 0.3688, 'low': 0.3688, 'close': 0.3688, 'volume': 0.0}
+{'ts': 1769257080000, 'open': 0.369, 'high': 0.369, 'low': 0.369, 'close': 0.369, 'volume': 0.0}
+{'ts': 1769257140000, 'open': 0.3695, 'high': 0.3695, 'low': 0.3695, 'close': 0.3695, 'volume': 0.0}
+{'ts': 1769257200000, 'open': 0.3696, 'high': 0.3696, 'low': 0.3696, 'close': 0.3696, 'volume': 0.0}
+{'ts': 1769257260000, 'open': 0.3695, 'high': 0.3695, 'low': 0.3695, 'close': 0.3695, 'volume': 0.0}
+{'ts': 1769257320000, 'open': 0.3695, 'high': 0.3695, 'low': 0.3695, 'close': 0.3695, 'volume': 0.0}
+{'ts': 1769257380000, 'open': 0.3696, 'high': 0.3696, 'low': 0.3696, 'close': 0.3696, 'volume': 0.0}
+{'ts': 1769257440000, 'open': 0.3697, 'high': 0.3697, 'low': 0.3697, 'close': 0.3697, 'volume': 0.0}
+{'ts': 1769257500000, 'open': 0.3693, 'high': 0.3694, 'low': 0.3693, 'close': 0.3694, 'volume': 29.9}
+{'ts': 1769257260000, 'open': 0.3695, 'high': 0.3695, 'low': 0.3695, 'close': 0.3695, 'volume': 0.0}
+{'ts': 1769257320000, 'open': 0.3695, 'high': 0.3695, 'low': 0.3695, 'close': 0.3695, 'volume': 0.0}
+{'ts': 1769257380000, 'open': 0.3696, 'high': 0.3696, 'low': 0.3696, 'close': 0.3696, 'volume': 0.0}
+{'ts': 1769257440000, 'open': 0.3697, 'high': 0.3697, 'low': 0.3697, 'close': 0.3697, 'volume': 0.0}
+{'ts': 1769257500000, 'open': 0.3693, 'high': 0.3694, 'low': 0.3693, 'close': 0.3694, 'volume': 29.9}
+{'ts': 1769257560000, 'open': 0.3694, 'high': 0.3694, 'low': 0.3694, 'close': 0.3694, 'volume': 0.0}
+{'ts': 1769257620000, 'open': 0.3694, 'high': 0.3694, 'low': 0.3694, 'close': 0.3694, 'volume': 0.0}
+{'ts': 1769257680000, 'open': 0.3691, 'high': 0.3691, 'low': 0.3691, 'close': 0.3691, 'volume': 0.0}
+{'ts': 1769257740000, 'open': 0.3688, 'high': 0.3688, 'low': 0.3688, 'close': 0.3688, 'volume': 0.0}
+{'ts': 1769257800000, 'open': 0.3688, 'high': 0.3688, 'low': 0.3688, 'close': 0.3688, 'volume': 0.0}

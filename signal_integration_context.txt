@@ -1,0 +1,711 @@
+signal integration context dump @ 2026-02-16T06:26:41
+ROOT=C:\Users\user\Desktop\bybit_gerchik_bot
+
+==========================================================================================
+FILE: main.py exists=True size=28384
+==========================================================================================
+CLASSES:
+  class CandleAdapter
+  class LevelItem
+
+KEYWORD CONTEXT BLOCKS:
+      1: import logging
+      2: import os
+      3: import time
+      4: from datetime import datetime, timezone
+      5: from typing import Any, Dict, List, Optional, Tuple, TypedDict
+      6: 
+>>    7: from alerts import send_alert
+      8: from bybit_api import get_candles, get_tick_size, round_price_to_tick
+      9: from config import (
+     10:     ATR_PERIOD,
+     11:     ATR_STOP_MULT,  # множитель ATR для стоп-буфера
+     12:     BB_MULT,
+     13:     BB_PERIOD,
+     14:     EMA_FAST,
+     15:     EMA_SLOW,
+     16:     ENTRY_123_MODE,  # режим 1-2-3 ("WICK"/"CLOSE")
+     17:     ENTRY_MODE,  # "BREAKOUT" / "MARKET"
+     18:     MACD_FAST,
+     19:     MACD_SIGNAL,
+     20:     MACD_SLOW,
+     21:     MACD_USE_HIST,
+     22:     MIN_ATR_PCT,
+     23:     MIN_VOLUME_MULT,
+     24:     OBSERVE_ONLY,
+     25:     OBV_SLOPE_LEN,
+     26:     RR_RATIO,  # RR для TP
+     27:     RSI_MAX_FOR_LONG,
+     35:     # ... existing ...
+     36:     USE_RSI_FILTER,
+     37:     WATCHLIST,
+     38: )
+     39: from db import get_conn, upsert_signal, upsert_signal_features
+     40: from indicators import atr, bollinger, ema, macd, obv, rsi
+     41: from signal_log import append_signal
+     42: from strategy import entry_123
+     43: from structure import pullback_candles
+     44: 
+     45: print("[BOOT] main.py reached after imports", flush=True)
+     46: 
+     47: POLL_SECONDS = 60 * 5  # или 60*10
+     48: 
+     49: SIGNAL_COOLDOWN = 60 * 60
+     50: LEVEL_ALERT_COOLDOWN = 60 * 60
+     51: 
+     52: REQUEST_SLEEP = 0.15  # пауза между символами
+     53: RATE_LIMIT_SLEEP = 20  # пауза если поймали ErrCode 10006
+     54: 
+>>   55: # отдельный cooldown ТОЛЬКО ДЛЯ ЛОГА "signal suppressed"
+     56: SUPPRESSED_LOG_COOLDOWN = 60 * 15  # 15 минут
+     57: LAST_SUPPRESSED_LOG_TS: Dict[Tuple[str, str], float] = {}
+     58: 
+     59: VOLUME_AVG_WINDOW = 20
+     60: EMA_WARMUP_MULT = 5
+     61: 
+     62: LAST_SIGNAL_TS: Dict[Tuple[str, str], float] = {}
+     63: LAST_SIGNAL_CANDLE_ID: Dict[Tuple[str, str], Any] = {}
+     64: LAST_LEVEL_ALERT_TS: Dict[Tuple[str, float, str], float] = {}
+     65: 
+     66: # анти-спам отказов: (symbol, reason_key) -> candle_id
+     67: LAST_REJECT_CANDLE_ID: Dict[Tuple[str, str], Any] = {}
+     68: 
+     69: logging.basicConfig(
+     70:     level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s"
+     71: )
+     72: 
+     73: 
+     74: print("RUNNING FILE:", __file__)
+     75: print("CWD:", os.getcwd())
+    210: 
+    211: def mark_level_alert_sent(symbol: str, level: float, direction: str):
+    212:     key = (symbol, float(level), direction)
+    213:     LAST_LEVEL_ALERT_TS[key] = time.time()
+    214: 
+    215: 
+    216: def log_reject_once(symbol: str, reason_key: str, cid: Any, message: str):
+    217:     """
+    218:     Логирует отказ не чаще 1 раза на одну и ту же закрытую свечу (cid),
+    219:     отдельно по каждому reason_key.
+    220:     """
+    221:     key = (symbol, reason_key)
+    222:     if LAST_REJECT_CANDLE_ID.get(key) == cid:
+    223:         return
+    224:     LAST_REJECT_CANDLE_ID[key] = cid
+    225:     logging.info(message)
+    226: 
+    227: 
+    228: def log_suppressed_rarely(symbol: str, trend: str, message: str):
+    229:     """
+>>  230:     Лог "signal suppressed" делаем редким по времени (не по свечам),
+    231:     чтобы не засорял консоль.
+    232:     """
+    233:     key = (symbol, trend)
+    234:     now = time.time()
+    235:     if now - LAST_SUPPRESSED_LOG_TS.get(key, 0) < SUPPRESSED_LOG_COOLDOWN:
+    236:         return
+    237:     LAST_SUPPRESSED_LOG_TS[key] = now
+    238:     logging.info(message)
+    239: 
+    240: 
+    241: def process_symbol(symbol: str, candles: List[Dict[str, Any]]):
+    242:     min_need = max(EMA_SLOW + 5, ATR_PERIOD + 5, VOLUME_AVG_WINDOW + 5, 30)
+    243:     if len(candles) < min_need:
+    244:         logging.warning(f"{symbol}: not enough candles ({len(candles)} < {min_need})")
+    245:         return
+    246: 
+    247:     last_closed = candles[-2]
+    248:     last_cid = candle_id(last_closed, fallback_index=len(candles) - 2)
+    249: 
+    250:     last_price = last_closed["close"]
+    400:                     symbol,
+    401:                     "macd_bad",
+    402:                     last_cid,
+    403:                     f"{symbol}: MACD hist not bullish ({macd_hist:.6g} <= 0)",
+    404:                 )
+    405:                 return
+    406:             if trend == "DOWN" and macd_hist >= 0:
+    407:                 log_reject_once(
+    408:                     symbol,
+    409:                     "macd_bad",
+    410:                     last_cid,
+    411:                     f"{symbol}: MACD hist not bearish ({macd_hist:.6g} >= 0)",
+    412:                 )
+    413:                 return
+    414:         else:
+    415:             if trend == "UP" and macd_line <= macd_sig:
+    416:                 log_reject_once(
+    417:                     symbol,
+    418:                     "macd_bad",
+    419:                     last_cid,
+>>  420:                     f"{symbol}: MACD line <= signal ({macd_line:.6g} <= {macd_sig:.6g})",
+    421:                 )
+    422:                 return
+    423:             if trend == "DOWN" and macd_line >= macd_sig:
+    424:                 log_reject_once(
+    425:                     symbol,
+    426:                     "macd_bad",
+    427:                     last_cid,
+    428:                     f"{symbol}: MACD line >= signal ({macd_line:.6g} >= {macd_sig:.6g})",
+    429:                 )
+    430:                 return
+    431: 
+    432:     # Python
+    433:     # --- Apply filters (make them affect entries) ---
+    434: 
+    435:     # ... твои RSI/MACD фильтры как есть ...
+    436: 
+    437:     # NEW: require BB + MACD to exist (skip old-format signals)
+    438:     if bb_width_pct is None or macd_hist is None:
+    439:         log_reject_once(
+    440:             symbol,
+    473:         if trend == "UP" and obv_slope <= 0:
+    474:             log_reject_once(
+    475:                 symbol,
+    476:                 "obv_bad",
+    477:                 last_cid,
+    478:                 f"{symbol}: OBV slope not positive ({obv_slope:.6g})",
+    479:             )
+    480:             return
+    481:         if trend == "DOWN" and obv_slope >= 0:
+    482:             log_reject_once(
+    483:                 symbol,
+    484:                 "obv_bad",
+    485:                 last_cid,
+    486:                 f"{symbol}: OBV slope not negative ({obv_slope:.6g})",
+    487:             )
+    488:             return
+    489: 
+    490:     # сетап есть, но отправлять не будем из-за dedup/cooldown
+    491:     if not should_send_signal(symbol, trend, last_cid):
+    492:         log_suppressed_rarely(
+>>  493:             symbol, trend, f"{symbol}: signal suppressed (dedup/cooldown)"
+    494:         )
+    495:         return
+    496: 
+    497:     # --- Trade plan (Entry / SL / TP) ---
+    498:     c3 = candles[-2]  # последняя закрытая
+    499: 
+    500:     # tick size (Bybit perp)
+    501:     try:
+    502:         tick = get_tick_size(symbol)
+    503:     except Exception as e:
+    504:         log_reject_once(
+    505:             symbol, "tick_error", last_cid, f"{symbol}: tick size error: {e}"
+    506:         )
+    507:         return
+    508: 
+    509:     entry_mode_u = str(ENTRY_MODE).upper().strip()
+    510: 
+    511:     if entry_mode_u == "MARKET":
+    512:         # вход по рынку (условно по close последней закрытой)
+    513:         entry = round_price_to_tick(last_price, tick, direction="nearest")
+    559:     # --- Индикаторы (должны быть посчитаны выше в process_symbol): ---
+    560:     # rsi_val, macd_line, macd_sig, macd_hist, bb_mid, bb_upper, bb_lower, bb_width_pct, obv_val
+    561:     # и константы RSI_PERIOD, MACD_FAST, MACD_SLOW, MACD_SIGNAL, BB_PERIOD, BB_MULT
+    562: 
+    563:     def _fmt_num(x, fmt: str) -> str:
+    564:         """Безопасный форматтер: если None -> 'n/a'."""
+    565:         if x is None:
+    566:             return "n/a"
+    567:         try:
+    568:             return format(float(x), fmt)
+    569:         except Exception:
+    570:             return "n/a"
+    571: 
+    572:     extra_txt = (
+    573:         f"RSI({RSI_PERIOD}): {_fmt_num(rsi_val, '.2f')}\n"
+    574:         f"MACD({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}): hist={_fmt_num(macd_hist, '.3e')}\n"
+    575:         f"BB({BB_PERIOD},{BB_MULT}): width={_fmt_num(bb_width_pct, '.3%')}\n"
+    576:     )
+    577: 
+    578:     msg = (
+>>  579:         f"📈 SIGNAL: {symbol} {trend}\n"
+    580:         f"Close({TIMEFRAME}m): {last_price:.6g}\n"
+    581:         f"1-2-3 mode: {ENTRY_123_MODE}\n"
+    582:         f"EMA{EMA_FAST}: {ema_fast_val:.6g} | EMA{EMA_SLOW}: {ema_slow_val:.6g}\n"
+    583:         f"ATR({ATR_PERIOD}): {atr_val:.2e} ({atr_pct:.3%})\n"
+    584:         f"Volume: {last_vol:.2f} (avg {avg_vol:.2f} x{MIN_VOLUME_MULT})\n"
+    585:         f"Pullback: {pb}\n"
+    586:         f"{extra_txt}\n"
+    587:         f"Plan ({entry_mode_u}):\n"
+    588:         f"Tick: {tick}\n"
+    589:         f"Entry: {entry:.6g}\n"
+    590:         f"SL: {stop:.6g} (ATR buf {ATR_STOP_MULT}x)\n"
+    591:         f"TP: {tp:.6g} (RR {RR_RATIO}:1)\n"
+    592:         f"Risk: {risk:.6g}"
+    593:     )
+    594: 
+    595:     # --- SQLite: сохраняем сигнал (и фичи) ---
+    596:     sig_ts = int(last_closed.get("ts")) if last_closed.get("ts") is not None else None
+    597:     if sig_ts is not None:
+    598:         logging.info(f"{symbol}: signal_candle_ts={sig_ts} digits={len(str(sig_ts))}")
+    599: 
+    633:         "macd_signal": float(macd_sig) if macd_sig is not None else None,
+    634:         "macd_hist": float(macd_hist) if macd_hist is not None else None,
+    635:         "bb_mid": float(bb_mid) if bb_mid is not None else None,
+    636:         "bb_upper": float(bb_upper) if bb_upper is not None else None,
+    637:         "bb_lower": float(bb_lower) if bb_lower is not None else None,
+    638:         "bb_width_pct": float(bb_width_pct) if bb_width_pct is not None else None,
+    639:         "obv": float(obv_val) if obv_val is not None else None,
+    640:         "atr": float(atr_val),
+    641:         "atr_pct": float(atr_pct),
+    642:         "ema_fast": float(ema_fast_val),
+    643:         "ema_slow": float(ema_slow_val),
+    644:         "avg_vol": float(avg_vol),
+    645:         "last_vol": float(last_vol),
+    646:     }
+    647: 
+    648:     try:
+    649:         conn = get_conn()
+    650:         logging.info(
+    651:             f"DB path in runtime: {conn.execute('PRAGMA database_list').fetchall()}"
+    652:         )
+>>  653:         logging.info(f"{symbol}: WILL SAVE SIGNAL id={signal_id}")
+    654:         try:
+    655:             upsert_signal(conn, db_signal)  # теперь внутри BEGIN IMMEDIATE + retry
+    656:             upsert_signal_features(
+    657:                 conn, features_row
+    658:             )  # теперь внутри BEGIN IMMEDIATE + retry
+    659:         finally:
+    660:             conn.close()
+    661:         logging.info(f"{symbol}: SAVED SIGNAL id={signal_id}")
+    662:     except Exception:
+    663:         logging.exception(f"{symbol}: DB upsert failed")
+    664: 
+    665:     # --- alerts / observe ---
+    666:     logging.info(msg)
+    667:     logging.info(f"{symbol}: WILL SEND ALERT observe_only={OBSERVE_ONLY}")
+    668:     if not OBSERVE_ONLY:
+    669:         send_alert(msg)
+    670: 
+    671:     mark_signal_sent(symbol, trend, last_cid)
+    672: 
+    673:     # если хочешь полностью уйти от CSV — просто удали append_signal ниже
+    746:                     send_alert(text)
+    747:                 mark_level_alert_sent(symbol, level, "UP")
+    748: 
+    749:             if down_cross and should_send_level_alert(symbol, level, "DOWN"):
+    750:                 note_txt = f"\n📝 {note}" if note else ""
+    751:                 text = f"⚡ {symbol} закрылся НИЖЕ уровня {level}. close={last_close}{note_txt}"
+    752:                 logging.info(text)
+    753:                 if not OBSERVE_ONLY:
+    754:                     send_alert(text)
+    755:                 mark_level_alert_sent(symbol, level, "DOWN")
+    756: 
+    757: 
+    758: def main():
+    759:     # init_db()  # Шаг 2: инициализация SQLite
+    760:     conn = get_conn()
+    761: 
+    762:     logging.info(
+    763:         f"DB PRAGMA database_list: {conn.execute('PRAGMA database_list').fetchall()}"
+    764:     )
+    765:     conn.close()
+>>  766:     logging.info("15-min Signal Bot started")
+    767: 
+    768:     if not OBSERVE_ONLY:
+    769:         send_alert("🚀 15-min Signal Bot запущен и работает!")
+    770:     else:
+    771:         logging.info("OBSERVE_ONLY=True (alerts disabled)")
+    772: 
+    773:     levels_map = ensure_levels_map(TARGET_LEVELS)
+    774: 
+    775:     while True:
+    776:         try:
+    777:             candles_cache: Dict[str, List[Dict[str, Any]]] = {}
+    778: 
+    779:             # 1) Получаем свечи и обрабатываем сигналы по каждому символу
+    780:             for symbol in WATCHLIST:
+    781:                 try:
+    782:                     raw = get_candles(symbol, TIMEFRAME, limit=250)
+    783:                 except Exception as e:
+    784:                     msg = str(e)
+    785:                     logging.warning(f"{symbol}: get_candles error: {e}")
+    786: 
+
+==========================================================================================
+FILE: strategy.py exists=True size=3531
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+  (no keyword hits)
+
+==========================================================================================
+FILE: alerts.py exists=True size=525
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+      1: import requests
+      2: from env import TG_TOKEN, TG_CHAT_ID
+      3: 
+      4: def send_alert(text):
+      5:     """
+>>    6:     Отправляет сообщение в Telegram
+      7:     """
+      8:     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+      9:     try:
+     10:         r = requests.post(url, json={
+     11:             "chat_id": TG_CHAT_ID,
+     12:             "text": text
+     13:         })
+     14:         if r.status_code != 200:
+     15:             print(f"Telegram alert failed: {r.status_code} {r.text}")
+     16:     except Exception as e:
+     17:         print(f"Telegram alert exception: {e}")
+
+==========================================================================================
+FILE: signal_tracker.py exists=True size=9864
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+     39: 
+     40: def hit_entry(trend: str, high: float, low: float, entry: float) -> bool:
+     41:     return (high >= entry) if trend == "UP" else (low <= entry)
+     42: 
+     43: 
+     44: # ---------------------------------------------------------------------
+     45: # DB helpers
+     46: 
+     47: 
+     48: def fetch_open_signals(conn: sqlite3.Connection, limit: int = 800):
+     49:     cur = conn.cursor()
+     50:     cur.execute(
+     51:         """
+     52:         SELECT
+     53:             id, symbol, trend,
+     54:             entry, sl, tp,
+     55:             tp1, tp2, sl_be, tp1_hit,
+     56:             signal_candle_ts, status, entry_fill_ts
+     57:         FROM signals
+     58:         WHERE status IN ('pending_entry','active')
+>>   59:         ORDER BY signal_candle_ts ASC
+     60:         LIMIT ?
+     61:         """,
+     62:         (limit,),
+     63:     )
+     64:     return cur.fetchall()
+     65: 
+     66: 
+     67: def update_signal(conn: sqlite3.Connection, signal_id: str, **fields) -> None:
+     68:     sets = ", ".join([f"{k}=?" for k in fields.keys()])
+     69:     params = list(fields.values()) + [signal_id]
+     70:     conn.execute(f"UPDATE signals SET {sets} WHERE id=?", params)
+     71: 
+     72: 
+     73: def get_signal_by_id(conn: sqlite3.Connection, signal_id: str) -> dict:
+     74:     cur = conn.cursor()
+     75:     cur.execute("SELECT * FROM signals WHERE id=? LIMIT 1", (signal_id,))
+     76:     row = cur.fetchone()
+     77:     if not row:
+     78:         return {}
+     79:     keys = [d[0] for d in cur.description]
+    261:                 compute_and_store_stats(conn, get_signal_by_id(conn, signal_id))
+    262:                 return
+    263: 
+    264:     if now_ms >= entry_fill_ts + TIME_STOP_MS:
+    265:         update_signal(
+    266:             conn,
+    267:             signal_id,
+    268:             status="expired",
+    269:             exit_ts=now_ms,
+    270:             exit_reason="time_stop_90m",
+    271:         )
+    272:         compute_and_store_stats(conn, get_signal_by_id(conn, signal_id))
+    273:         logging.info(f"{signal_id}: TIME-STOP 90m")
+    274: 
+    275: 
+    276: # ---------------------------------------------------------------------
+    277: # Main loop
+    278: 
+    279: 
+    280: def main():
+>>  281:     logging.info("Signal tracker started")
+    282:     last_minute = 0
+    283: 
+    284:     while True:
+    285:         now_ms = int(time.time() * 1000)
+    286:         conn = get_conn()
+    287:         processed = 0
+    288: 
+    289:         try:
+    290:             rows = fetch_open_signals(conn)
+    291:             for r in rows:
+    292:                 processed += 1
+    293:                 (
+    294:                     signal_id,
+    295:                     symbol,
+    296:                     trend,
+    297:                     entry,
+    298:                     sl,
+    299:                     tp,
+    300:                     tp1,
+    301:                     tp2,
+    324:                         trend,
+    325:                         float(entry),
+    326:                         tp,
+    327:                         tp1,
+    328:                         tp2,
+    329:                         float(sl),
+    330:                         sl_be,
+    331:                         tp1_hit,
+    332:                         int(entry_fill_ts),
+    333:                         now_ms,
+    334:                     )
+    335: 
+    336:             commit_with_retry(conn)
+    337: 
+    338:         finally:
+    339:             conn.close()
+    340: 
+    341:         minute = int(time.time() // 60)
+    342:         if minute != last_minute:
+    343:             last_minute = minute
+>>  344:             logging.info(f"tracker alive | processed={processed}")
+    345: 
+    346:         time.sleep(10)
+    347: 
+    348: 
+    349: if __name__ == "__main__":
+    350:     main()
+
+==========================================================================================
+FILE: signal_log.py exists=True size=1123
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+      1: # Python
+      2: import csv
+      3: import os
+      4: from datetime import datetime, timezone
+      5: from typing import Dict, Any
+      6: 
+      7: LOG_PATH = "signals.csv"
+      8: 
+      9: FIELDS = [
+     10:     "id",
+     11:     "created_ts_utc",
+     12:     "symbol", "signal_tf", "trend",
+     13:     "entry_mode",
+     14:     "entry", "sl", "tp",
+     15:     "tick", "risk",
+     16:     "signal_candle_ts",   # ts последней ЗАКРЫТОЙ 15m свечи, по которой создан сигнал
+     17:     "raw_text",
+     18: ]
+     19: 
+>>   20: def append_signal(signal: Dict[str, Any], path: str = LOG_PATH) -> None:
+     21:     is_new = not os.path.exists(path)
+     22: 
+     23:     # простой уникальный id (символ + ts сигнальной свечи + тренд)
+     24:     sid = f"{signal['symbol']}|{signal.get('signal_candle_ts')}|{signal['trend']}"
+     25: 
+     26:     row = {
+     27:         "id": sid,
+     28:         "created_ts_utc": datetime.now(timezone.utc).isoformat(),
+     29:         **{k: signal.get(k) for k in FIELDS if k not in ("id", "created_ts_utc")}
+     30:     }
+     31: 
+     32:     with open(path, "a", newline="", encoding="utf-8") as f:
+     33:         w = csv.DictWriter(f, fieldnames=FIELDS)
+     34:         if is_new:
+     35:             w.writeheader()
+     36:         w.writerow(row)
+
+==========================================================================================
+FILE: bot.py exists=True size=363
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+      1: import requests
+      2: 
+      3: TOKEN = "8558370534:AAHqHCg0jcpK3AHh2Vp_z5KUlB6RfQUpybQ"
+      4: CHAT_ID = "813863740"
+      5: 
+>>    6: url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+      7: 
+      8: response = requests.post(url, json={
+      9:     "chat_id": CHAT_ID,
+     10:     "text": "✅ Тестовое сообщение. Бот работает!"
+     11: })
+     12: 
+     13: print(response.status_code)
+     14: print(response.text)
+
+==========================================================================================
+FILE: bybit_api.py exists=True size=4673
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+  (no keyword hits)
+
+==========================================================================================
+FILE: config.py exists=True size=4708
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+     94: # --- Extra filters (V1, no external providers) ---
+     95: 
+     96: USE_RSI_FILTER = True
+     97: RSI_PERIOD = 14
+     98: RSI_MAX_FOR_LONG = 70.0  # UP: не входить если RSI слишком высокий
+     99: RSI_MIN_FOR_SHORT = 30.0  # DOWN: не входить если RSI слишком низкий
+    100: 
+    101: USE_MACD_FILTER = True
+    102: MACD_FAST = 12
+    103: MACD_SLOW = 26
+    104: MACD_SIGNAL = 9
+    105: MACD_USE_HIST = True  # если True: фильтр по hist
+    106: 
+    107: USE_BB_FILTER = True
+    108: BB_PERIOD = 20
+    109: BB_MULT = 2.0
+    110: BB_MIN_WIDTH_PCT = 0.008  # 0.8% (мягко). Подстроим позже.
+    111: 
+    112: USE_OBV_FILTER = False  # можно включить позже
+    113: OBV_SLOPE_LEN = 20
+>>  114: # Уровни для Telegram уведомлений
+    115: TARGET_LEVELS = {
+    116:     "APEUSDT": [
+    117:         {
+    118:             "price": 0.2182,
+    119:             "note": "Вход по данной сделке",
+    120:         },  # пример уровня, меняешь на нужный и пошешь текст
+    121:         {"price": 0.22, "note": "Сопротивление / фиксация"},
+    122:         {"price": 0.19226, "note": "Сопротивление / фиксация"},
+    123:     ],
+    124:     "HUMAUSDT": [
+    125:         {"price": 0.02776, "note": "Вход по данной сделке"},
+    126:         {"price": 0.02830, "note": "Уровень из H4"},
+    127:         {"price": 0.02618, "note": "Мин"},
+    128:         {"price": 0.02691, "note": "Макс"},
+    129:     ],
+    130:     "NOTUSDT": [
+    131:         {"price": 0.0005778, "note": "Уровень из H4"},
+    132:         {"price": 0.0005779, "note": "Уровень из H4"},
+    133:     ],
+    134:     "DUSKUSDT": [
+
+==========================================================================================
+FILE: db.py exists=True size=15199
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+    228:                         "CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signals(symbol);"
+    229:                     )
+    230: 
+    231:                 _exec_with_retry(conn, _do, retries=10, base_sleep_s=0.12)
+    232:                 return
+    233:             finally:
+    234:                 conn.close()
+    235: 
+    236:         except sqlite3.OperationalError as e:
+    237:             last_err = e
+    238:             if _is_locked(e):
+    239:                 time.sleep(sleep_s)
+    240:                 continue
+    241:             raise
+    242: 
+    243:     raise sqlite3.OperationalError(
+    244:         f"init_db failed after retries; last error: {last_err}"
+    245:     )
+    246: 
+    247: 
+>>  248: def upsert_signal(conn: sqlite3.Connection, signal: Dict[str, Any]) -> None:
+    249:     def _do():
+    250:         conn.execute(
+    251:             """
+    252:             INSERT INTO signals(
+    253:                 id, created_ts_utc, symbol, signal_tf, trend, entry_mode,
+    254:                 entry, sl, tp, tp1, tp2, sl_be, tp1_hit, tp1_hit_ts,
+    255:                 tick, risk, signal_candle_ts, raw_text,
+    256:                 status
+    257:             ) VALUES (
+    258:                 :id, :created_ts_utc, :symbol, :signal_tf, :trend, :entry_mode,
+    259:                 :entry, :sl, :tp, :tp1, :tp2, :sl_be, COALESCE(:tp1_hit, 0), :tp1_hit_ts,
+    260:                 :tick, :risk, :signal_candle_ts, :raw_text,
+    261:                 COALESCE(:status, 'pending_entry')
+    262:             )
+    263:             ON CONFLICT(id) DO UPDATE SET
+    264:                 created_ts_utc=excluded.created_ts_utc,
+    265:                 symbol=excluded.symbol,
+    266:                 signal_tf=excluded.signal_tf,
+    267:                 trend=excluded.trend,
+    268:                 entry_mode=excluded.entry_mode,
+    260:                 :tick, :risk, :signal_candle_ts, :raw_text,
+    261:                 COALESCE(:status, 'pending_entry')
+    262:             )
+    263:             ON CONFLICT(id) DO UPDATE SET
+    264:                 created_ts_utc=excluded.created_ts_utc,
+    265:                 symbol=excluded.symbol,
+    266:                 signal_tf=excluded.signal_tf,
+    267:                 trend=excluded.trend,
+    268:                 entry_mode=excluded.entry_mode,
+    269:                 entry=excluded.entry,
+    270:                 sl=excluded.sl,
+    271:                 tp=excluded.tp,
+    272:                 tp1=excluded.tp1,
+    273:                 tp2=excluded.tp2,
+    274:                 sl_be=excluded.sl_be,
+    275:                 tick=excluded.tick,
+    276:                 risk=excluded.risk,
+    277:                 signal_candle_ts=excluded.signal_candle_ts,
+    278:                 raw_text=excluded.raw_text
+    279:             """,
+>>  280:             signal,
+    281:         )
+    282: 
+    283:     _exec_with_retry(conn, _do, retries=10, base_sleep_s=0.12)
+    284: 
+    285: 
+    286: def upsert_signal_features(conn: sqlite3.Connection, row: Dict[str, Any]) -> None:
+    287:     if not row or "signal_id" not in row:
+    288:         raise ValueError("upsert_signal_features: row must contain signal_id")
+    289: 
+    290:     def _do():
+    291:         conn.execute(
+    292:             """
+    293:             INSERT INTO signal_features(
+    294:                 signal_id, created_ts_utc, symbol, signal_candle_ts,
+    295:                 rsi14,
+    296:                 macd, macd_signal, macd_hist,
+    297:                 bb_mid, bb_upper, bb_lower, bb_width_pct,
+    298:                 obv,
+    299:                 atr, atr_pct, ema_fast, ema_slow, avg_vol, last_vol
+    300:             ) VALUES (
+    376: 
+    377:     _exec_with_retry(conn, _do, retries=10, base_sleep_s=0.12)
+    378: 
+    379: 
+    380: def get_last_candle_ts(conn: sqlite3.Connection, symbol: str) -> Optional[int]:
+    381:     cur = conn.cursor()
+    382:     cur.execute("SELECT MAX(ts) FROM candles_1m WHERE symbol=?", (symbol,))
+    383:     v = cur.fetchone()[0]
+    384:     return int(v) if v is not None else None
+    385: 
+    386: 
+    387: def get_candles_range(
+    388:     conn: sqlite3.Connection, symbol: str, ts_from: int, ts_to: int
+    389: ) -> List[Tuple]:
+    390:     cur = conn.cursor()
+    391:     cur.execute(
+    392:         """
+    393:         SELECT ts, open, high, low, close, volume
+    394:         FROM candles_1m
+    395:         WHERE symbol=? AND ts>=? AND ts<=?
+>>  396:         ORDER BY ts ASC
+    397:         """,
+    398:         (symbol, int(ts_from), int(ts_to)),
+    399:     )
+    400:     return cur.fetchall()
+    401: 
+    402: 
+    403: def get_candle_1m(conn: sqlite3.Connection, symbol: str, ts: int) -> Optional[Tuple]:
+    404:     cur = conn.cursor()
+    405:     cur.execute(
+    406:         """
+    407:         SELECT ts, open, high, low, close, volume
+    408:         FROM candles_1m
+    409:         WHERE symbol=? AND ts=?
+    410:         LIMIT 1
+    411:         """,
+    412:         (symbol, int(ts)),
+    413:     )
+    414:     return cur.fetchone()
+
+==========================================================================================
+FILE: logger.py exists=True size=141
+==========================================================================================
+KEYWORD CONTEXT BLOCKS:
+  (no keyword hits)

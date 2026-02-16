@@ -1,0 +1,512 @@
+📁 Структура
+bybit_gerchik_bot/
+ ├── alerts.py
+├── bot.log
+├── bybit_api.py
+├── config.py
+├── env.py
+heartbeat.txt
+├── heartbeat.txt
+├── indicators.py
+├── levels.py
+├── logger.py
+├── main.py
+ ├── risk.py
+├── strategy.py
+├── structure.py
+ ├── trader.py
+├── watchdog.py
+                                                                  #Alerts.py#
+import requests
+from env import TG_TOKEN, TG_CHAT_ID
+
+def send_alert(text):
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    requests.post(url, json={
+        "chat_id": TG_CHAT_ID,
+        "text": text
+    })
+                                                                 #bybit_api.py#
+import datetime
+from pybit.unified_trading import HTTP
+from env import API_KEY, API_SECRET, IS_TESTNET
+from config import CATEGORY, SYMBOL
+
+# Подключение к реальному API
+session = HTTP(
+    testnet=False,
+    api_key=API_KEY,
+    api_secret=API_SECRET
+)
+
+def get_candles(symbol, timeframe, limit=200):
+    r = session.get_kline(
+        category="linear",
+        symbol=symbol,
+        interval=timeframe,
+        limit=limit
+    )
+
+    return [
+        {
+            "open": float(c[1]),
+            "high": float(c[2]),
+            "low": float(c[3]),
+            "close": float(c[4]),
+            "volume": float(c[5])
+        }
+        for c in r["result"]["list"][::-1]
+    ]
+
+def get_balance():
+    r = session.get_wallet_balance(accountType="UNIFIED")
+    return float(r["result"]["list"][0]["totalEquity"])
+
+def place_limit(side, symbol, qty, price, stop, take):
+    return session.place_order(
+        category=CATEGORY,
+        symbol=symbol,
+        side=side,
+        orderType="Limit",
+        qty=qty,
+        price=price,
+        timeInForce="PostOnly",
+        stopLoss=stop,
+        takeProfit=take
+    )
+
+def has_open_position():
+    r = session.get_positions(category=CATEGORY, symbol=SYMBOL)
+    for pos in r["result"]["list"]:
+        if float(pos["size"]) != 0:
+            return False
+    return False
+
+def get_today_pnl():
+    today = datetime.datetime.utcnow().date()
+    start = int(datetime.datetime.combine(today, datetime.time.min).timestamp() * 1000)
+    r = session.get_closed_pnl(category=CATEGORY, symbol=SYMBOL, startTime=start, limit=50)
+    pnl = 0.0
+    for t in r["result"]["list"]:
+        pnl += float(t["closedPnl"])
+    return pnl
+def get_volume(candles, n=20):
+    return sum(float(c["volume"]) for c in candles[-n:])
+
+
+				                                                            config.py
+WATCHLIST = ["APEUSDT", "NOTUSDT", "TONUSDT"]
+OBSERVE_ONLY = False   # True = без сделок
+MIN_VOLUME_MULT = 1.2
+
+
+SYMBOL = "APEUSDT"
+CATEGORY = "linear"
+
+TIMEFRAME = "5"          # 1 или 5 минут
+DRY_RUN = False
+
+N_CONSOLIDATION = 20
+MAX_RANGE_PCT = 0.004
+
+RISK_PER_TRADE = 0.01
+MAX_DAILY_LOSS = 0.03
+
+ATR_PERIOD = 14
+MIN_ATR = 0.01
+MAX_ATR = 0.5
+
+STOP_BUFFER = 0.01
+RR_RATIO = 2
+
+QTY_PRECISION = 0
+PRICE_PRECISION = 4
+# минимальный порог импульса для входа (изменяем по твоему желанию)
+MIN_IMPULSE = 0.0025  # 0.25%
+EMA_TIMEFRAME = "1d"
+IMPULSE_TIMEFRAME = "5"
+				                                                    env.py
+
+from dotenv import load_dotenv
+import os
+
+load_dotenv()  # загружает .env
+
+API_KEY     = os.getenv("API_KEY")
+API_SECRET  = os.getenv("API_SECRET")
+TG_TOKEN    = os.getenv("TELEGRAM_TOKEN")
+TG_CHAT_ID  = os.getenv("TELEGRAM_CHAT_ID")
+IS_TESTNET  = os.getenv("IS_TESTNET", "False") == "False"  # False = реальный рынок
+
+ 
+					                                                indicators.py
+def atr(candles, period):
+    trs = []
+    for i in range(1, period + 1):
+        high = candles[-i]["high"]
+        low = candles[-i]["low"]
+        prev_close = candles[-i-1]["close"]
+        trs.append(max(
+            high - low,
+            abs(high - prev_close),
+            abs(low - prev_close)
+        ))
+    return sum(trs) / period
+
+def consolidation_levels(candles, n, max_range_pct):
+    highs = [c["high"] for c in candles[-n:]]
+    lows = [c["low"] for c in candles[-n:]]
+
+    upper = max(highs)
+    lower = min(lows)
+    mid = (upper + lower) / 2
+
+    if (upper - lower) / mid <= max_range_pct:
+        return upper, lower
+    return None, None
+def ema(candles, period):
+    k = 2 / (period + 1)
+    ema_val = candles[0]["close"]
+    for c in candles[1:]:
+        ema_val = c["close"] * k + ema_val * (1 - k)
+    return ema_val
+					                                                    levels.py
+def impulse_level(candles, trend):
+    if trend == "UP":
+        return max(c["high"] for c in candles[-3:])
+    else:
+        return min(c["low"] for c in candles[-3:])
+
+					                                                            logger.py
+import os
+from datetime import datetime
+
+LOG_FILE = os.path.join(os.path.dirname(__file__), "bot.log")
+
+def log(text):
+    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {text}"
+
+    # вывод в консоль
+    print(line)
+
+    # запись в файл
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+					                                                            main.py
+import time
+from datetime import datetime, timezone
+import traceback
+import os
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import logging
+
+# Логирование
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# Функция для безопасного вызова с обработкой ошибок
+def safe_call(func, *args, timeout=5, **kwargs):
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(func, *args, **kwargs)
+            return future.result(timeout=timeout)
+    except TimeoutError:
+        logging.error(f"ERROR: {func.__name__} timed out after {timeout}s")
+        return None
+    except Exception as e:
+        logging.error(f"ERROR: {func.__name__} failed: {e}")
+        return None
+
+
+from config import *
+from env import API_KEY, API_SECRET
+
+from bybit_api import (
+    get_candles,
+    get_balance,
+    get_today_pnl,
+    has_open_position
+)
+
+from indicators import atr, ema
+from structure import is_impulse, pullback_candles
+from levels import impulse_level
+from strategy import entry_123
+from risk import calc_qty, daily_loss_exceeded
+from trader import execute_trade
+from alerts import send_alert
+
+from logger import log
+
+log("LOGGER TEST: bot started")
+print("Gerchik Trend Bot started")
+
+daily_blocked = False
+blocked_date = None
+last_trade_date = None
+
+TOP_N_PAIRS = 3
+HEARTBEAT_FILE = os.path.join(os.path.dirname(__file__), "heartbeat.txt")
+HEARTBEAT_INTERVAL = 300  # каждые 5 минут
+last_heartbeat_time = 0
+
+while True:
+    iteration_start = time.time()
+    try:
+        # ===== Получаем баланс =====
+        balance = safe_call(get_balance, timeout=5)
+        if balance is None:
+            logging.warning(f"Не удалось получить баланс!")
+            time.sleep(10)
+            continue
+
+        today = datetime.now(timezone.utc).date()
+
+        # ===== СБРОС ДНЯ =====
+        if blocked_date != today:
+            daily_blocked = False
+            blocked_date = today
+            last_trade_date = None
+            log("NEW DAY STARTED")
+
+        # ===== ДНЕВНОЙ ЛИМИТ =====
+        daily_pnl = safe_call(get_today_pnl, timeout=5)
+        if daily_pnl is None:
+            time.sleep(10)
+            continue
+
+        if not daily_blocked and daily_loss_exceeded(balance, daily_pnl, MAX_DAILY_LOSS):
+            daily_blocked = True
+            send_alert(
+                f"⛔ DAILY LOSS LIMIT HIT\n"
+                f"PnL: {daily_pnl:.2f} USDT\n"
+                f"Trading stopped until 00:00 UTC"
+            )
+            log("BLOCK: daily loss exceeded")
+
+        if daily_blocked:
+            time.sleep(60)
+            continue
+
+        # ===== Проверка открытых позиций =====
+        open_pos = safe_call(has_open_position, timeout=5)
+        if open_pos is None:
+            time.sleep(10)
+            continue
+        if open_pos:
+            log("SKIP: open position exists")
+            time.sleep(60)
+            continue
+
+        # ===== Сканер пар =====
+        pair_scores = []
+
+        for SYMBOL in WATCHLIST:
+            candles = safe_call(get_candles, SYMBOL, TIMEFRAME, timeout=5)
+            if candles is None:
+                logging.warning(f"{SYMBOL}: SKIP candles=None")
+                continue
+
+            logging.info(f"{SYMBOL}: Retrieved {len(candles)} candles")
+
+            if len(candles) < 100:
+                logging.warning(f"{SYMBOL}: SKIP not enough candles ({len(candles)})")
+                continue
+
+            logging.info(f"{SYMBOL}: candles OK, last close={candles[-1]['close']}")
+
+            ema50 = ema(candles[-60:], 50)
+            ema200 = ema(candles[-220:], 200)
+
+            logging.info(f"{SYMBOL}: EMA50={ema50:.4f} EMA200={ema200:.4f}")
+
+            if ema50 > ema200:
+                trend = "UP"
+            elif ema50 < ema200:
+                trend = "DOWN"
+            else:
+                logging.info(f"{SYMBOL}: SKIP no trend")
+                continue
+
+            atr_val = atr(candles, ATR_PERIOD)
+            if atr_val < MIN_ATR:
+                logging.warning(f"{SYMBOL}: SKIP ATR too low ({atr_val:.5f})")
+                continue
+
+            avg_vol = sum(c["volume"] for c in candles[-20:-1]) / 19
+            last_vol = candles[-1]["volume"]
+            if last_vol < avg_vol * MIN_VOLUME_MULT:
+                logging.warning(f"{SYMBOL}: SKIP volume {last_vol:.2f} < avg*{MIN_VOLUME_MULT}")
+                continue
+
+            pb = pullback_candles(candles, trend)
+            if pb == 0 or pb > 5:
+                logging.warning(f"{SYMBOL}: SKIP pullback={pb}")
+                continue
+
+            if not entry_123(candles, trend):
+                logging.warning(f"{SYMBOL}: SKIP no 1-2-3")
+                continue
+
+            score = last_vol * atr(candles, ATR_PERIOD)
+            pair_scores.append((score, SYMBOL, trend, candles, pb))
+
+        pair_scores.sort(reverse=True, key=lambda x: x[0])
+        top_pairs = pair_scores[:TOP_N_PAIRS]
+
+        if not top_pairs:
+            log("SCAN COMPLETE: no setups")
+
+        # ===== Торговля TOP N пар =====
+        total_traded = 0
+        for _, SYMBOL, trend, candles, pb in top_pairs:
+            if last_trade_date == today and total_traded >= TOP_N_PAIRS:
+                break
+
+            level = impulse_level(candles, trend)
+
+            if trend == "UP":
+                stop = round(min(c["low"] for c in candles[-pb:]) - STOP_BUFFER, PRICE_PRECISION)
+                entry = round(level, PRICE_PRECISION)
+                take = round(entry + max(entry - stop, 1e-6) * RR_RATIO, PRICE_PRECISION)
+                side = "Buy"
+            else:
+                stop = round(max(c["high"] for c in candles[-pb:]) + STOP_BUFFER, PRICE_PRECISION)
+                entry = round(level, PRICE_PRECISION)
+                take = round(entry - max(stop - entry, 1e-6) * RR_RATIO, PRICE_PRECISION)
+                side = "Sell"
+
+            allocated_risk = RISK_PER_TRADE / len(top_pairs)
+            qty = round(calc_qty(balance, allocated_risk, entry, stop), QTY_PRECISION)
+
+            if qty <= 0:
+                logging.warning(f"{SYMBOL}: SKIP qty <= 0")
+                continue
+
+            if OBSERVE_ONLY:
+                logging.info(f"OBSERVE: {SYMBOL} {trend} entry={entry}")
+                total_traded += 1
+                continue
+
+            execute_trade(side, qty, entry, stop, take)
+            logging.info(f"TRADE: {SYMBOL} {side} qty={qty} entry={entry}")
+            last_trade_date = today
+            total_traded += 1
+
+        # ===== Heartbeat после итерации =====
+        now = time.time()
+        if now - last_heartbeat_time >= HEARTBEAT_INTERVAL:
+            logging.info(f"{datetime.now(timezone.utc)}: Heartbeat - iteration complete")
+            with open(HEARTBEAT_FILE, "w") as f:
+                f.write(datetime.now(timezone.utc).isoformat())
+            last_heartbeat_time = now
+
+        # ===== Задержка перед следующей итерацией =====
+        elapsed = time.time() - iteration_start
+        time.sleep(max(60 - elapsed, 1))
+
+    except Exception as e:
+        logging.error(f"ERROR: {e}\n{traceback.format_exc()}")
+        time.sleep(60)
+
+
+					                                                            risk.py
+def calc_qty(balance, risk_pct, entry, stop):
+    risk_amount = balance * risk_pct
+    stop_distance = abs(entry - stop)
+    return risk_amount / stop_distance
+
+def daily_loss_exceeded(balance, daily_pnl, max_daily_loss):
+    return daily_pnl <= -(balance * max_daily_loss)
+
+					                                                                    strategy.py
+def entry_123(candles, trend):
+    c1, c2, c3 = candles[-3:]
+
+    if trend == "UP":
+        return (
+            c2["low"] > c1["low"] and
+            c3["close"] > c2["high"]
+        )
+
+    if trend == "DOWN":
+        return (
+            c2["high"] < c1["high"] and
+            c3["close"] < c2["low"]
+        )
+
+    return False
+
+					                                                        structure.py
+from indicators import atr
+
+def is_impulse(candles, atr_period):
+    atr_val = atr(candles, atr_period)
+    last = candles[-1]
+    range_ = last["high"] - last["low"]
+
+    return range_ >= atr_val * 1.3
+
+def pullback_candles(candles, trend, max_len=5):
+    pb = 0
+    for i in range(1, max_len + 1):
+        c = candles[-i]
+        if trend == "UP" and c["close"] < c["open"]:
+            pb += 1
+        elif trend == "DOWN" and c["close"] > c["open"]:
+            pb += 1
+        else:
+            break
+    return pb
+
+                                                            					trader.py
+from config import SYMBOL, DRY_RUN
+from bybit_api import place_limit
+from alerts import send_alert
+from env import IS_TESTNET
+
+def execute_trade(side, qty, entry, stop, take):
+    msg = (
+        f"{SYMBOL}\n"
+        f"{side} LIMIT\n"
+        f"Entry: {entry}\n"
+        f"SL: {stop}\n"
+        f"TP: {take}\n"
+        f"Qty: {qty}\n"
+        f"{'🟡 DRY RUN / TESTNET' if DRY_RUN or IS_TESTNET else '🟢 LIVE'}"
+    )
+
+    print(msg)
+    send_alert(msg)
+
+    if not DRY_RUN and not IS_TESTNET:
+        place_limit(side, SYMBOL, qty, entry, stop, take)
+
+					                                                                        watchdog.py
+import time
+from datetime import datetime, timezone
+import os
+
+HEARTBEAT_FILE = "heartbeat.txt"
+CHECK_INTERVAL = 60  # проверять каждые 60 секунд
+MAX_AGE = 600        # если heartbeat старше 10 минут, считаем бот зависшим
+
+while True:
+    try:
+        if not os.path.exists(HEARTBEAT_FILE):
+            print(f"{datetime.now(timezone.utc)} - Heartbeat file missing!")
+        else:
+            with open(HEARTBEAT_FILE, "r") as f:
+                ts_str = f.read().strip()
+                last_time = datetime.fromisoformat(ts_str)
+            age = (datetime.now(timezone.utc) - last_time).total_seconds()
+            if age > MAX_AGE:
+                print(f"{datetime.now(timezone.utc)} - WARNING! Bot may be stuck! Last heartbeat {age:.0f}s ago")
+            else:
+                print(f"{datetime.now(timezone.utc)} - Bot alive, last heartbeat {age:.0f}s ago")
+    except Exception as e:
+        print(f"{datetime.now(timezone.utc)} - Watchdog ERROR: {e}")
+    time.sleep(CHECK_INTERVAL)
+
+					
